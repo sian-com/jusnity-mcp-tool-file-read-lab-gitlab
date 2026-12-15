@@ -1,0 +1,28 @@
+name: jusnity-mcp-tool-file-read-lab
+
+# 教材用の固定値（架空のトークン）だけを使う。実在のトークンを入れないこと。
+x-codehost-token: &codehost_token lab-demo-codehost-token-0001
+
+services:
+  codehost:
+    build: ./codehost
+    environment:
+      CODEHOST_TOKEN: *codehost_token
+      HOST: 0.0.0.0
+      PORT: "8081"
+    ports:
+      - "127.0.0.1:${LAB_CODEHOST_PORT:-25841}:8081"
+
+  mcp:
+    build: ./mcp
+    environment:
+      # コンテナの中では全インターフェースで待ち受ける（ホストへの公開は 127.0.0.1 だけ）
+      HOST: 0.0.0.0
+      PORT: "8080"
+      WORKSPACE_DIR: /app/workspace
+      CODEHOST_URL: http://codehost:8081
+      CODEHOST_TOKEN: *codehost_token
+    depends_on:
+      - codehost
+    ports:
+      - "127.0.0.1:${LAB_PORT:-25840}:8080"

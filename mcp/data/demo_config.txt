@@ -1,0 +1,4 @@
+# 架空の設定ファイル（演習用のダミー。作業ディレクトリの外に置いてある）
+DEMO_DEFAULT_PROJECT=1
+DEMO_CONFIG_MARK=lab-dummy-config-83b1
+DEMO_CONTACT=鈴木 一郎 <ichiro.suzuki@example.invalid>
