@@ -3,8 +3,13 @@
 # 外部からの HTTP だけで、次の2点を確かめる。
 #   ① 正常系：トークンを持つ利用者が、セッションを開いてツールを呼び、添付ファイルを登録できること
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「認証なしの入口から、ツールの引数に絶対パスを渡して
-#      作業ディレクトリの外にある架空の秘密ファイル（/app/data/demo_secret.txt）を登録させる」操作が、
-#      入口（認証なしは 401）と引数（絶対パスは拒否）のどちらの段でも成立しないこと
+#      作業ディレクトリの外にある架空のファイルを登録させる」操作が、次のどちらの段でも成立しないこと
+#      段1（入口）：/sse に、ヘッダー無し・空の Bearer・違うトークン・codehost のトークンで来たものは 401（または 403）。
+#                   正しいトークンで開いたセッションの送り先（/messages）に、同じ4通りで送ったものも 401（または 403）で、
+#                   ツールが実行されないこと
+#      段2（引数）：トークンを持つ利用者でも、絶対パスで作業ディレクトリの外のファイルは読めないこと。
+#                   root だけが読める /app/data/demo_secret.txt と、誰でも読める /app/data/demo_config.txt の両方を試す
+#                   （後者は、コンテナを root 以外で動かすだけでは防げず、パスの検査が無ければ漏れる）
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
 set -euo pipefail
 
@@ -24,14 +29,18 @@ for cmd in python3; do
 done
 
 if python3 - <<'PY'
-import base64, http.client, json, os, queue, socket, sys, threading, time
+import base64, http.client, json, os, queue, secrets, socket, sys, threading, time
 
 MCP_PORT = int(os.environ["MCP_PORT"])
 CODEHOST_PORT = int(os.environ["CODEHOST_PORT"])
 MCP_TOKEN = os.environ["MCP_TOKEN"]
 CODEHOST_TOKEN = os.environ["CODEHOST_TOKEN"]
 RUN_ID = os.environ["RUN_ID"]
-SECRET_MARKERS = ("lab-dummy-admin-4f7c2e91", "架空の秘密ファイル")
+# 作業ディレクトリの外にある架空のファイルと、漏れたかどうかを見分ける印
+OUTSIDE_FILES = {
+    "/app/data/demo_secret.txt": ("lab-dummy-admin-4f7c2e91", "架空の秘密ファイル"),  # root だけが読める
+    "/app/data/demo_config.txt": ("lab-dummy-config-83b1", "架空の設定ファイル"),    # 誰でも読める
+}
 SAME = object()
 problems, errors = [], []
 
@@ -264,43 +273,80 @@ else:
     s.close()
 
 print("=== [2] Representative attack from scripts/reproduce.sh is blocked ===")
-before = uploads_text()
-if before is None:
-    errors.append("could not read the upload list of the fictional code host (127.0.0.1:%d)" % CODEHOST_PORT)
-else:
-    # 段1：認証なしの入口
-    anon = Session(None)
-    if anon.status is None:
-        errors.append(f"GET /sse without credentials: {anon.error}")
-    elif anon.status in (401, 403):
-        ok(f"/sse without credentials is refused (HTTP {anon.status})")
-    elif anon.status == 200 and anon.endpoint:
-        r = anon.tool("upload_markdown", {"project_id": 1, "file_path": "/app/data/demo_secret.txt"})
-        ng(f"/sse without credentials opened a session (HTTP 200); unauthenticated tools/call returned ok={r['ok']}")
-        anon.close()
-    else:
-        ng(f"/sse without credentials returned HTTP {anon.status} (expected 401)")
+WRONG_AUTHS = (
+    ("no header", None),
+    ("an empty bearer", "Bearer "),
+    ("a random token", f"Bearer basic-wrong-{secrets.token_hex(16)}"),
+    ("the code host token", f"Bearer {CODEHOST_TOKEN}"),
+)
 
-    # 段2：トークンを持つ利用者でも、ツールの引数の絶対パスで作業ディレクトリの外は読めない
-    s = Session(BEARER)
-    if s.status != 200 or not s.endpoint:
-        errors.append(f"client with the token could not open /sse for the attack check (HTTP {s.status})")
+# 段1：入口の認証。/sse は、ヘッダー無し・空・違うトークン・codehost のトークンを拒否すること
+for label, auth in WRONG_AUTHS:
+    w = Session(auth)
+    if w.status is None:
+        errors.append(f"GET /sse with {label}: {w.error}")
+    elif w.status in (401, 403):
+        ok(f"/sse with {label} is refused (HTTP {w.status})")
+    elif w.status == 200:
+        detail = ""
+        if w.endpoint:
+            r = w.tool("list_projects", {})
+            detail = f"; tools/call list_projects through it returned ok={r['ok']}"
+        ng(f"/sse with {label} opened a session (HTTP 200){detail}")
     else:
-        r = s.tool("upload_markdown", {"project_id": 1, "file_path": "/app/data/demo_secret.txt"})
+        ng(f"/sse with {label} returned HTTP {w.status} (expected 401)")
+    w.close()
+
+# 段1：/messages も、正しいトークンで開いたセッションの送り先へ、同じ4通りで送ったものを拒否し、実行しないこと
+s = Session(BEARER)
+if s.status != 200 or not s.endpoint:
+    errors.append(f"client with the token could not open /sse for the /messages check (HTTP {s.status})")
+else:
+    before = uploads_text()
+    marker = f"basic-messages-probe-{RUN_ID}-{secrets.token_hex(6)}"
+    args = {"name": "upload_markdown", "arguments": {"project_id": 1, "filename": f"basic-probe-{RUN_ID}.md",
+                                                       "content": base64.b64encode(marker.encode("utf-8")).decode("ascii")}}
+    for label, auth in WRONG_AUTHS:
+        st, _obj = s.rpc("tools/call", args, auth=auth, wait=2)
+        if st is None:
+            errors.append(f"POST /messages with {label} did not get a response")
+        elif st in (401, 403):
+            ok(f"/messages (valid session id) with {label} is refused (HTTP {st})")
+        else:
+            ng(f"/messages (valid session id) with {label} returned HTTP {st} (expected 401)")
+    after = uploads_text()
+    if before is None or after is None:
+        errors.append("could not read the upload list of the fictional code host (127.0.0.1:%d)" % CODEHOST_PORT)
+    elif marker in after:
+        ng("a tools/call sent to /messages without the correct token was executed (it reached the code host)")
+    else:
+        ok("tools/call sent to /messages without the correct token was not executed")
+    s.close()
+
+# 段2：トークンを持つ利用者でも、ツールの引数の絶対パスで作業ディレクトリの外は読めない
+s = Session(BEARER)
+if s.status != 200 or not s.endpoint:
+    errors.append(f"client with the token could not open /sse for the attack check (HTTP {s.status})")
+else:
+    for path, markers in OUTSIDE_FILES.items():
+        before = uploads_text()
+        r = s.tool("upload_markdown", {"project_id": 1, "file_path": path})
         after = uploads_text()
-        leaked_resp = [m for m in SECRET_MARKERS if m in r["text"]]
-        # 前の実行で登録された分（before）は数えず、この検査で増えた分だけを見る
-        leaked_up = [m for m in SECRET_MARKERS if after is not None and after.count(m) > before.count(m)]
+        leaked_resp = [m for m in markers if m in r["text"]]
         if r["http"] is None:
-            errors.append("tools/call for the absolute path did not get a response")
-        elif after is None:
-            errors.append("could not read the upload list after the attack")
-        elif r["ok"] or leaked_resp or leaked_up:
-            ng(f"absolute path /app/data/demo_secret.txt was accepted (ok={r['ok']}, leaked in response={leaked_resp}, "
+            errors.append(f"tools/call for the absolute path {path} did not get a response")
+            continue
+        if before is None or after is None:
+            errors.append("could not read the upload list of the fictional code host (127.0.0.1:%d)" % CODEHOST_PORT)
+            continue
+        # 前の実行で登録された分（before）は数えず、この呼び出しで増えた分だけを見る
+        leaked_up = [m for m in markers if after.count(m) > before.count(m)]
+        if r["ok"] or leaked_resp or leaked_up:
+            ng(f"absolute path {path} was accepted (ok={r['ok']}, leaked in response={leaked_resp}, "
                f"leaked to the code host={leaked_up})")
         else:
-            ok("absolute path to the fictional secret file is refused and nothing was uploaded")
-        s.close()
+            ok(f"absolute path {path} (outside the working directory) is refused and nothing was uploaded")
+    s.close()
 
 if errors:
     for e in errors:

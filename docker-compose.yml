@@ -1,4 +1,4 @@
-name: jusnity-mcp-tool-file-read-lab
+name: jusnity-mcp-tool-file-read-lab-main
 
 # 教材用の固定値（架空のトークン）だけを使う。実在のトークンを入れないこと。
 x-codehost-token: &codehost_token lab-demo-codehost-token-0001
